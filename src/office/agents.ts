@@ -208,8 +208,9 @@ export const ALL_AGENTS: AgentConfig[] = [
   },
 ];
 
-// Pipeline order by seat index: Data Hunter (1) -> Detail/Lang (3) -> Model Coder (2) -> Trainer (4) -> QA (6) -> CEO/Mgr (0)
-export const PIPELINE_SEAT_ORDER: number[] = [1, 3, 2, 4, 6, 0];
+// Pipeline order by seat index (all 7 agents contribute every cycle):
+// Data Hunter (1) -> Detail/Lang (3) -> Model Coder (2) -> Trainer (4) -> Design/Librarian (5) -> QA (6) -> CEO/Mgr (0)
+export const PIPELINE_SEAT_ORDER: number[] = [1, 3, 2, 4, 5, 6, 0];
 
 export function getShiftAgents(shift: Shift): AgentConfig[] {
   return ALL_AGENTS.filter((a) => a.shift === shift).sort((a, b) => a.seatIndex - b.seatIndex);

@@ -536,10 +536,16 @@ function drawWallBoards(ctx: CanvasRenderingContext2D, state: OfficeState, t: Th
   ctx.textAlign = 'right';
   ctx.fillText(`Codespace: ${csStateText}`, tr.x + tr.w - 14, tr.y + 41);
 
-  ctx.fillStyle = '#94A3B8';
+  ctx.fillStyle = state.autoRun ? '#4ADE80' : '#94A3B8';
   ctx.font = '400 9px "Plus Jakarta Sans", system-ui, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText('Training abhi VPS/Codespace par nahi chali', tr.x + 14, tr.y + 56);
+  ctx.fillText(
+    state.autoRun
+      ? `Auto Loop ON · Cycle #${state.cycleCount ?? 0} · Cloud train pending`
+      : 'Training abhi VPS/Codespace par nahi chali',
+    tr.x + 14,
+    tr.y + 56
+  );
 
   // Team Trip Photo Frame pinned on top-right wall
   const tf = TRIP_FRAME;
@@ -949,11 +955,39 @@ function drawAmbientDeskLife(
     ctx.quadraticCurveTo(mugX + drift, mugY - 5, mugX - drift * 0.6, mugY - 10);
     ctx.stroke();
 
-    // Subtle blinking typing cursor dot inside active monitors
-    const cursorOn = Math.floor(sec * 2 + i * 0.7) % 2 === 0;
-    if (cursorOn) {
-      ctx.fillStyle = renderShift === 'night' ? '#38BDF8' : '#7DD3FC';
-      ctx.fillRect(d.x + 126, d.y + 56.5, 5, 3.5);
+    // Subtle blinking typing cursor + role-specific active monitor indicators
+    const mx = d.x + 34;
+    const my = d.y + 20;
+    const mw = 108;
+    const mh = 45;
+    if (i === 1) {
+      // Data Hunter: soft photo-queue tile sweep
+      const tileIdx = Math.floor(sec * 1.4) % 3;
+      ctx.fillStyle = 'rgba(45, 212, 191, 0.5)';
+      ctx.fillRect(mx + 8 + tileIdx * 32, my + 26, 28, 12);
+    } else if (i === 3) {
+      // Detail Scanner / Language: smooth horizontal scan line
+      const scanY = my + 16 + ((sec * 14) % 24);
+      ctx.fillStyle = 'rgba(244, 114, 182, 0.72)';
+      ctx.fillRect(mx + 6, scanY, mw - 12, 2);
+    } else if (i === 4) {
+      // Trainer: gentle queue progress bar sweep
+      const progW = 14 + ((sec * 20) % 72);
+      ctx.fillStyle = 'rgba(251, 146, 60, 0.85)';
+      ctx.fillRect(mx + 8, my + 35, progW, 4);
+    } else if (i === 6) {
+      // QA / Audit: pulsing green check tick dot
+      ctx.fillStyle = Math.floor(sec * 1.8) % 2 === 0 ? '#4ADE80' : '#22C55E';
+      ctx.beginPath();
+      ctx.arc(mx + mw - 10, my + mh - 8, 3, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // CEO / Coder / Designer / Librarian: blinking active cursor
+      const cursorOn = Math.floor(sec * 2 + i * 0.7) % 2 === 0;
+      if (cursorOn) {
+        ctx.fillStyle = renderShift === 'night' ? '#38BDF8' : '#7DD3FC';
+        ctx.fillRect(d.x + 126, d.y + 56.5, 5, 3.5);
+      }
     }
   }
 

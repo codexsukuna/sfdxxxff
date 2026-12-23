@@ -28,6 +28,7 @@ interface OfficeCanvasProps {
   command: OfficeActionCommand | null;
   onSelectAgent: (seatIndex: number) => void;
   onPipelineStepComplete: (agentName: string, line: string) => void;
+  onPipelineCycleComplete: () => void;
   onShiftHandoverCommit: () => void;
   onVendingCommit: (agentName: string, itemId: VendingItemId) => boolean;
   onBusyChange: (busy: boolean) => void;
@@ -179,6 +180,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   command,
   onSelectAgent,
   onPipelineStepComplete,
+  onPipelineCycleComplete,
   onShiftHandoverCommit,
   onVendingCommit,
   onBusyChange,
@@ -203,6 +205,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   const callbacksRef = useRef({
     onSelectAgent,
     onPipelineStepComplete,
+    onPipelineCycleComplete,
     onShiftHandoverCommit,
     onVendingCommit,
     onBusyChange,
@@ -210,6 +213,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   callbacksRef.current = {
     onSelectAgent,
     onPipelineStepComplete,
+    onPipelineCycleComplete,
     onShiftHandoverCommit,
     onVendingCommit,
     onBusyChange,
@@ -222,7 +226,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
     const totalCoins = Object.values(s.agents).reduce((sum, a) => sum + a.coins, 0);
     const doneTotal = Object.values(s.agents).reduce((sum, a) => sum + a.done, 0);
     const tripId = s.tripPhotos[0]?.id ?? '';
-    const key = `${targetShift}|${totalCoins}|${doneTotal}|${s.dataset.length}|${s.gh.csState}|${tripId}`;
+    const key = `${targetShift}|${totalCoins}|${doneTotal}|${s.dataset.length}|${s.gh.csState}|${tripId}|${s.autoRun ? 1 : 0}|${s.cycleCount ?? 0}`;
     if (staticCanvasRef.current && staticKeyRef.current === key) {
       return staticCanvasRef.current;
     }
@@ -347,6 +351,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
                 animRef.current = null;
                 posesRef.current = makeHomePoses(anim.renderShift);
                 callbacksRef.current.onBusyChange(false);
+                callbacksRef.current.onPipelineCycleComplete();
               } else {
                 const backPath = [...anim.waypoints].reverse();
                 anim.phase = 'to_home';

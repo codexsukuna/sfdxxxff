@@ -79,6 +79,8 @@ export interface OfficeState {
   logs: string[];
   gh: GitHubMeta;
   tripPhotos: TeamTripPhoto[];
+  autoRun?: boolean;
+  cycleCount?: number;
 }
 
 export interface LocalSecrets {

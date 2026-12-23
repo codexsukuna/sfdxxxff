@@ -309,3 +309,33 @@ export async function stopCodespace(token: string, name: string): Promise<GitHub
   }
   return (await res.json()) as GitHubCodespace;
 }
+
+/**
+ * Checks existing Codespaces first; reuses running one, starts stopped one,
+ * or creates a new one (idle timeout 30 min) if none exists.
+ */
+export async function ensureAutoCodespace(
+  token: string,
+  owner: string,
+  repo: string
+): Promise<{
+  mode: 'reused' | 'started' | 'created';
+  codespace: GitHubCodespace;
+}> {
+  const list = await listCodespaces(token);
+  const targetFullName = `${owner}/${repo}`.toLowerCase();
+  const preferred =
+    list.find((c) => c.repository?.full_name?.toLowerCase() === targetFullName) ?? list[0];
+
+  if (preferred) {
+    const st = (preferred.state || '').toLowerCase();
+    if (st === 'available' || st === 'running' || st === 'starting' || st === 'rebuilding') {
+      return { mode: 'reused', codespace: preferred };
+    }
+    const started = await startCodespace(token, preferred.name);
+    return { mode: 'started', codespace: started };
+  }
+
+  const created = await createCodespace(token, owner, repo);
+  return { mode: 'created', codespace: created };
+}

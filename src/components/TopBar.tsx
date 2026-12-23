@@ -5,7 +5,8 @@ interface TopBarProps {
   shift: Shift;
   clockText: string;
   isBusy: boolean;
-  onRunWork: () => void;
+  autoRun: boolean;
+  onToggleAutoRun: () => void;
   onSwitchShift: () => void;
   onOpenSettings: () => void;
 }
@@ -14,7 +15,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   shift,
   clockText,
   isBusy,
-  onRunWork,
+  autoRun,
+  onToggleAutoRun,
   onSwitchShift,
   onOpenSettings,
 }) => {
@@ -51,11 +53,14 @@ export const TopBar: React.FC<TopBarProps> = ({
       <nav className="flex items-center gap-1.5 sm:gap-2 shrink-0" aria-label="Office controls">
         <button
           type="button"
-          onClick={onRunWork}
-          disabled={isBusy}
-          className="h-8 sm:h-9 px-2.5 sm:px-3.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-bold whitespace-nowrap shrink-0 transition-colors"
+          onClick={onToggleAutoRun}
+          className={`h-8 sm:h-9 px-2.5 sm:px-3.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+            autoRun
+              ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+              : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+          }`}
         >
-          Kaam Chalao
+          {autoRun ? 'Auto ON · Roko' : 'Kaam Chalao'}
         </button>
         <button
           type="button"

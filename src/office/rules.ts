@@ -16,6 +16,7 @@ import {
 export const DEFAULT_REPO_NAME = 'sukuna-office-data';
 export const DEFAULT_MONTHLY_LIMIT_CORE_HOURS = 120;
 export const DEFAULT_CORE_COUNT = 2;
+export const CYCLES_PER_SHIFT = 2;
 
 const PRIVATE_LOCATION_KEYWORDS = [
   'home',
@@ -84,6 +85,8 @@ export function createInitialOfficeState(now: Date = new Date()): OfficeState {
       monthlyLimit: DEFAULT_MONTHLY_LIMIT_CORE_HOURS,
     },
     tripPhotos: [],
+    autoRun: false,
+    cycleCount: 0,
   };
 }
 
@@ -247,16 +250,69 @@ export function applyShiftSwitch(state: OfficeState, now: Date = new Date()): Of
   const nextShift: Shift = state.shift === 'day' ? 'night' : 'day';
   const outgoing = state.shift === 'day' ? 'Din' : 'Raat';
   const incoming = nextShift === 'day' ? 'Din' : 'Raat';
+
+  // Outgoing team rests between shifts so non-stop office stays healthy & balanced
+  const refreshedAgents: Record<string, AgentState> = { ...state.agents };
+  for (const cfg of ALL_AGENTS) {
+    if (cfg.shift === state.shift) {
+      const cur = state.agents[cfg.name] ?? { coins: 50, mood: 80, energy: 85, done: 0 };
+      refreshedAgents[cfg.name] = {
+        ...cur,
+        energy: clamp(cur.energy + 35, 0, 100),
+        mood: clamp(cur.mood + 15, 0, 100),
+      };
+    }
+  }
+
   return {
     ...state,
     shift: nextShift,
     sel: 0,
+    agents: refreshedAgents,
     logs: appendLog(
       state.logs,
-      `${outgoing} team ne handover diya: "bacha kaam log mein hai" — ${incoming} shift shuru.`,
+      `${outgoing} team ne handover diya: "bacha kaam log mein hai" — ${incoming} shift shuru (outgoing team rest par).`,
       now
     ),
   };
+}
+
+export interface CodespaceSummary {
+  name: string;
+  state: string;
+  repository?: { full_name?: string };
+  machine?: { cpus?: number };
+}
+
+export type CodespaceDecision =
+  | { action: 'reuse_running'; codespace: CodespaceSummary }
+  | { action: 'start_existing'; codespace: CodespaceSummary }
+  | { action: 'create_new' };
+
+/**
+ * Picks whether to reuse an already-running Codespace, start an existing stopped one,
+ * or create a brand new one when none exists.
+ */
+export function chooseCodespaceAction(
+  list: CodespaceSummary[],
+  targetFullName: string
+): CodespaceDecision {
+  if (!Array.isArray(list) || list.length === 0) {
+    return { action: 'create_new' };
+  }
+  const normalizedTarget = targetFullName.trim().toLowerCase();
+  const preferred =
+    list.find((c) => c.repository?.full_name?.toLowerCase() === normalizedTarget) ?? list[0];
+
+  const st = (preferred.state || '').toLowerCase();
+  if (st === 'available' || st === 'running' || st === 'starting' || st === 'rebuilding') {
+    return { action: 'reuse_running', codespace: preferred };
+  }
+  return { action: 'start_existing', codespace: preferred };
+}
+
+export function shouldAutoSwitchShift(completedCycles: number): boolean {
+  return completedCycles > 0 && completedCycles % CYCLES_PER_SHIFT === 0;
 }
 
 export function containsPrivateLocationLabel(label: string): boolean {
@@ -409,6 +465,8 @@ export function serializeStateForRepo(state: OfficeState): string {
       monthlyLimit: Number(state.gh.monthlyLimit) || DEFAULT_MONTHLY_LIMIT_CORE_HOURS,
     },
     tripPhotos: Array.isArray(state.tripPhotos) ? state.tripPhotos.slice(0, 6) : [],
+    autoRun: Boolean(state.autoRun),
+    cycleCount: typeof state.cycleCount === 'number' && state.cycleCount >= 0 ? state.cycleCount : 0,
   };
 
   return JSON.stringify(payload, null, 2);
@@ -496,5 +554,7 @@ export function mergeRestoredState(raw: unknown, fallback: OfficeState): OfficeS
     logs,
     gh,
     tripPhotos,
+    autoRun: Boolean(obj.autoRun),
+    cycleCount: typeof obj.cycleCount === 'number' && obj.cycleCount >= 0 ? obj.cycleCount : 0,
   };
 }

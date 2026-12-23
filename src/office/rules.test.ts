@@ -7,6 +7,7 @@ import {
   applyShiftSwitch,
   applyTeamTrip,
   applyVendingPurchase,
+  chooseCodespaceAction,
   computeTotalCoins,
   createInitialOfficeState,
   estimateCodespaceUsage,
@@ -15,14 +16,15 @@ import {
   parseGitHubRepoInput,
   sanitizeLogEntry,
   serializeStateForRepo,
+  shouldAutoSwitchShift,
 } from './rules';
 import { ALL_AGENTS, getShiftAgents, PIPELINE_SEAT_ORDER } from './agents';
 
-test('has strictly 14 fixed agents (7 day, 7 night)', () => {
+test('has strictly 14 fixed agents (7 day, 7 night) and all 7 run in pipeline', () => {
   assert.equal(ALL_AGENTS.length, 14);
   assert.equal(getShiftAgents('day').length, 7);
   assert.equal(getShiftAgents('night').length, 7);
-  assert.equal(PIPELINE_SEAT_ORDER.length, 6);
+  assert.equal(PIPELINE_SEAT_ORDER.length, 7);
 });
 
 test('initial state starts on day shift with 14 initialized agents and empty dataset', () => {
@@ -160,4 +162,44 @@ test('sanitizeLogEntry and serializeStateForRepo never leak secrets', () => {
   const restored = mergeRestoredState(JSON.parse(json), s0);
   assert.equal(restored.shift, 'day');
   assert.equal(Object.keys(restored.agents).length, 14);
+});
+
+test('chooseCodespaceAction reuses running, starts stopped, or creates new', () => {
+  assert.equal(chooseCodespaceAction([], 'u/r').action, 'create_new');
+
+  const stopped = chooseCodespaceAction(
+    [{ name: 'cs-old', state: 'Shutdown', repository: { full_name: 'u/r' } }],
+    'u/r'
+  );
+  assert.equal(stopped.action, 'start_existing');
+
+  const running = chooseCodespaceAction(
+    [
+      { name: 'cs-other', state: 'Shutdown', repository: { full_name: 'u/other' } },
+      { name: 'cs-main', state: 'Available', repository: { full_name: 'u/r' } },
+    ],
+    'u/r'
+  );
+  assert.equal(running.action, 'reuse_running');
+  if (running.action === 'reuse_running') {
+    assert.equal(running.codespace.name, 'cs-main');
+  }
+});
+
+test('shouldAutoSwitchShift triggers every 2 completed cycles and shift switch restores outgoing energy', () => {
+  assert.equal(shouldAutoSwitchShift(0), false);
+  assert.equal(shouldAutoSwitchShift(1), false);
+  assert.equal(shouldAutoSwitchShift(2), true);
+  assert.equal(shouldAutoSwitchShift(3), false);
+  assert.equal(shouldAutoSwitchShift(4), true);
+
+  const s0 = createInitialOfficeState();
+  const tiredDay = {
+    ...s0,
+    agents: { ...s0.agents, Kabir: { coins: 70, mood: 60, energy: 40, done: 2 } },
+  };
+  const switched = applyShiftSwitch(tiredDay);
+  assert.equal(switched.shift, 'night');
+  assert.equal(switched.agents.Kabir.energy, 75);
+  assert.equal(switched.agents.Kabir.mood, 75);
 });

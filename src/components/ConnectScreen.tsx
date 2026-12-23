@@ -61,7 +61,7 @@ export const ConnectScreen: React.FC<ConnectScreenProps> = ({
               Sukuna Software Company
             </h1>
             <p className="text-xs text-slate-400 leading-snug mt-0.5">
-              GitHub connect karo — repo na ho to khud ban jayega aur seedha office khulega.
+              Token daalte hi repo, Codespace (reuse/create) aur saare agents ka continuous kaam khud chalu ho jayega.
             </p>
           </div>
         </div>

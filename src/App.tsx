@@ -14,10 +14,12 @@ import {
   estimateCodespaceUsage,
   formatClockTime,
   parseGitHubRepoInput,
+  shouldAutoSwitchShift,
 } from './office/rules';
 import {
   connectAndEnsureRepo,
   createCodespace,
+  ensureAutoCodespace,
   listCodespaces,
   restoreStateFromRepo,
   saveStateToRepo,
@@ -136,27 +138,89 @@ export default function App() {
     document.body.dataset.view = enteredOffice ? 'office' : 'connect';
     document.body.dataset.shift = officeState.shift;
     document.body.dataset.coins = String(totalCoins);
-  }, [enteredOffice, officeState.shift, totalCoins]);
+    document.body.dataset.autorun = officeState.autoRun ? 'on' : 'off';
+  }, [enteredOffice, officeState.shift, officeState.autoRun, totalCoins]);
 
-  const triggerCommand = (
-    type: OfficeActionCommand['type'],
-    extra?: { agentName?: string; itemId?: VendingItemId }
-  ) => {
-    if (isBusyAnim) return;
-    cmdSeqRef.current += 1;
-    setCommand({ id: cmdSeqRef.current, type, ...extra });
+  const triggerCommand = useCallback(
+    (
+      type: OfficeActionCommand['type'],
+      extra?: { agentName?: string; itemId?: VendingItemId },
+      force?: boolean
+    ) => {
+      if (!force && isBusyAnim) return;
+      cmdSeqRef.current += 1;
+      setCommand({ id: cmdSeqRef.current, type, ...extra });
+    },
+    [isBusyAnim]
+  );
+
+  // Continuous Non-Stop Auto-Run scheduler: whenever autoRun is ON and office is idle, launch next pipeline cycle automatically
+  useEffect(() => {
+    if (!enteredOffice || !officeState.autoRun || isBusyAnim) return;
+    const t = window.setTimeout(() => {
+      if (officeStateRef.current.autoRun) {
+        triggerCommand('pipeline', undefined, true);
+      }
+    }, 900);
+    return () => window.clearTimeout(t);
+  }, [enteredOffice, officeState.autoRun, isBusyAnim, officeState.cycleCount, officeState.shift, triggerCommand]);
+
+  const runAutoCodespaceSetup = async (
+    token: string,
+    owner: string,
+    repo: string
+  ): Promise<{ csName: string; csState: string; coreCount: number; note: string }> => {
+    try {
+      const { mode, codespace } = await ensureAutoCodespace(token, owner, repo);
+      const modeText =
+        mode === 'reused'
+          ? `Pehle se bana Codespace reuse kiya: ${codespace.name}`
+          : mode === 'started'
+            ? `Pehle se bana Codespace start kiya: ${codespace.name}`
+            : `Naya Codespace bana diya: ${codespace.name}`;
+      return {
+        csName: codespace.name,
+        csState: codespace.state || 'Starting',
+        coreCount: codespace.machine?.cpus || 2,
+        note: modeText,
+      };
+    } catch (err) {
+      return {
+        csName: '',
+        csState: 'Permission/Limit',
+        coreCount: 2,
+        note: `Codespace auto-setup skipped (${err instanceof Error ? err.message : 'check codespace permission'}).`,
+      };
+    }
   };
 
   const handleConnectInitial = async (token: string, repoName: string, isPublic: boolean) => {
     const res = await connectAndEnsureRepo(token, repoName, isPublic, officeStateRef.current);
     setSecrets((prev) => ({ ...prev, ghToken: token }));
-    setOfficeState({
+
+    // Automatically check existing Codespace (reuse/start) or create one
+    const csResult = await runAutoCodespaceSetup(token, res.owner, res.repo);
+
+    const nextState: OfficeState = {
       ...res.state,
+      autoRun: true, // Token daalte hi sab kaam khud chalu ho jayega!
+      gh: {
+        ...res.state.gh,
+        csName: csResult.csName || res.state.gh.csName,
+        csState: csResult.csState,
+        coreCount: csResult.coreCount,
+        lastCheck: Date.now(),
+      },
       logs: [
+        `${formatClockTime()} — Auto work ON: sabhi agents apne kaam par lag gaye.`,
+        `${formatClockTime()} — ${csResult.note}`,
         `${formatClockTime()} — GitHub connected: ${res.owner}/${res.repo} (${res.created ? 'naya repo bana' : 'existing repo'}).`,
         ...res.state.logs,
       ].slice(0, 80),
-    });
+    };
+
+    setOfficeState(nextState);
+    void saveStateToRepo(token, res.owner, res.repo, nextState).catch(() => {});
     setConnectedFlag(true);
     setEnteredOffice(true);
   };
@@ -168,15 +232,28 @@ export default function App() {
   ): Promise<string> => {
     const res = await connectAndEnsureRepo(token, repoName, isPublic, officeStateRef.current);
     setSecrets((prev) => ({ ...prev, ghToken: token.trim() }));
-    setOfficeState({
+
+    const csResult = await runAutoCodespaceSetup(token.trim(), res.owner, res.repo);
+    const nextState: OfficeState = {
       ...res.state,
+      autoRun: true,
+      gh: {
+        ...res.state.gh,
+        csName: csResult.csName || res.state.gh.csName,
+        csState: csResult.csState,
+        coreCount: csResult.coreCount,
+        lastCheck: Date.now(),
+      },
       logs: [
-        `${formatClockTime()} — GitHub connected: ${res.owner}/${res.repo}.`,
+        `${formatClockTime()} — ${csResult.note}`,
+        `${formatClockTime()} — GitHub connected: ${res.owner}/${res.repo}. Auto work ON.`,
         ...res.state.logs,
       ].slice(0, 80),
-    });
+    };
+    setOfficeState(nextState);
+    void saveStateToRepo(token.trim(), res.owner, res.repo, nextState).catch(() => {});
     setConnectedFlag(true);
-    return `Connected: ${res.owner}/${res.repo} (${res.isPublic ? 'public' : 'private'}).`;
+    return `Connected: ${res.owner}/${res.repo}. ${csResult.note}`;
   };
 
   const handleSaveToGitHub = async (): Promise<string> => {
@@ -299,6 +376,40 @@ export default function App() {
     setOfficeState((prev) => applyPipelineStep(prev, agentName, line));
   }, []);
 
+  const handlePipelineCycleComplete = useCallback(() => {
+    let shouldSwitch = false;
+    setOfficeState((prev) => {
+      const nextCycles = (prev.cycleCount ?? 0) + 1;
+      shouldSwitch = Boolean(prev.autoRun) && shouldAutoSwitchShift(nextCycles);
+      return {
+        ...prev,
+        cycleCount: nextCycles,
+      };
+    });
+
+    if (shouldSwitch) {
+      window.setTimeout(() => {
+        if (officeStateRef.current.autoRun) {
+          triggerCommand('shift', undefined, true);
+        }
+      }, 650);
+    }
+  }, [triggerCommand]);
+
+  const handleToggleAutoRun = useCallback(() => {
+    setOfficeState((prev) => {
+      const nextAuto = !prev.autoRun;
+      return {
+        ...prev,
+        autoRun: nextAuto,
+        logs: [
+          `${formatClockTime()} — ${nextAuto ? 'Continuous auto-work CHALU hua (shift apne aap badlegi).' : 'Auto-work PAUSE kiya gaya.'}`,
+          ...prev.logs,
+        ].slice(0, 80),
+      };
+    });
+  }, []);
+
   const handleShiftHandoverCommit = useCallback(() => {
     setOfficeState((prev) => applyShiftSwitch(prev));
   }, []);
@@ -359,7 +470,8 @@ export default function App() {
         shift={officeState.shift}
         clockText={clockText}
         isBusy={isBusyAnim}
-        onRunWork={() => triggerCommand('pipeline')}
+        autoRun={Boolean(officeState.autoRun)}
+        onToggleAutoRun={handleToggleAutoRun}
         onSwitchShift={() => triggerCommand('shift')}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -369,6 +481,7 @@ export default function App() {
         command={command}
         onSelectAgent={handleSelectAgent}
         onPipelineStepComplete={handlePipelineStepComplete}
+        onPipelineCycleComplete={handlePipelineCycleComplete}
         onShiftHandoverCommit={handleShiftHandoverCommit}
         onVendingCommit={handleVendingCommit}
         onBusyChange={setIsBusyAnim}
