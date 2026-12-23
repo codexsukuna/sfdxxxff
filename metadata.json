@@ -1,0 +1,6 @@
+{
+  "name": "Sukuna Software Company",
+  "description": "Virtual software company with 14 AI agents across Din and Raat shifts building a location-recognition neural network, backed by GitHub sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
