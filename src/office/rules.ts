@@ -10,6 +10,7 @@ import {
   GitHubMeta,
   OfficeState,
   Shift,
+  TrainingStats,
   VendingItemId,
 } from '../types';
 
@@ -17,6 +18,37 @@ export const DEFAULT_REPO_NAME = 'sukuna-office-data';
 export const DEFAULT_MONTHLY_LIMIT_CORE_HOURS = 120;
 export const DEFAULT_CORE_COUNT = 2;
 export const CYCLES_PER_SHIFT = 2;
+export const BATCH_SIZE = 5;
+
+export function createDefaultTrainingStats(): TrainingStats {
+  return {
+    queuedImages: 0,
+    trainedImages: 0,
+    batchCount: 0,
+    lastBatchLabel: 'Abhi koi batch deliver nahi hua',
+    activeStatus: 'idle',
+    weekNumber: 1,
+    dayOfWeek: 1,
+    weeklyMeetingsDone: 0,
+  };
+}
+
+export function getTrainingStats(state: OfficeState): TrainingStats {
+  const base = createDefaultTrainingStats();
+  const cur = state.training;
+  if (!cur) return base;
+  return {
+    queuedImages: Number.isFinite(cur.queuedImages) ? Math.max(0, Math.floor(cur.queuedImages)) : 0,
+    trainedImages: Number.isFinite(cur.trainedImages) ? Math.max(0, Math.floor(cur.trainedImages)) : 0,
+    batchCount: Number.isFinite(cur.batchCount) ? Math.max(0, Math.floor(cur.batchCount)) : 0,
+    lastBatchLabel: typeof cur.lastBatchLabel === 'string' ? cur.lastBatchLabel : base.lastBatchLabel,
+    activeStatus: cur.activeStatus || 'idle',
+    weekNumber: Number.isFinite(cur.weekNumber) && cur.weekNumber >= 1 ? Math.floor(cur.weekNumber) : 1,
+    dayOfWeek: clamp(Number.isFinite(cur.dayOfWeek) ? Math.floor(cur.dayOfWeek) : 1, 1, 7),
+    weeklyMeetingsDone:
+      Number.isFinite(cur.weeklyMeetingsDone) ? Math.max(0, Math.floor(cur.weeklyMeetingsDone)) : 0,
+  };
+}
 
 const PRIVATE_LOCATION_KEYWORDS = [
   'home',
@@ -87,6 +119,7 @@ export function createInitialOfficeState(now: Date = new Date()): OfficeState {
     tripPhotos: [],
     autoRun: false,
     cycleCount: 0,
+    training: createDefaultTrainingStats(),
   };
 }
 
@@ -264,14 +297,122 @@ export function applyShiftSwitch(state: OfficeState, now: Date = new Date()): Of
     }
   }
 
+  const prevTr = getTrainingStats(state);
+  const nextDay = prevTr.dayOfWeek < 7 ? prevTr.dayOfWeek + 1 : 7;
+
   return {
     ...state,
     shift: nextShift,
     sel: 0,
     agents: refreshedAgents,
+    training: {
+      ...prevTr,
+      dayOfWeek: nextDay,
+    },
     logs: appendLog(
       state.logs,
-      `${outgoing} team ne handover diya: "bacha kaam log mein hai" — ${incoming} shift shuru (outgoing team rest par).`,
+      `${outgoing} team ne handover diya: "bacha kaam log mein hai" — ${incoming} shift shuru (Week ${prevTr.weekNumber}, Day ${nextDay}/7).`,
+      now
+    ),
+  };
+}
+
+export function applyBatchDelivery(
+  state: OfficeState,
+  senderName: string,
+  receiverName: string,
+  batchSize: number = BATCH_SIZE,
+  now: Date = new Date()
+): OfficeState {
+  const prevTr = getTrainingStats(state);
+  const safeSize = Math.max(1, Math.floor(batchSize));
+  const nextBatch = prevTr.batchCount + 1;
+  const nextQueued = prevTr.queuedImages + safeSize;
+  const label = `Batch #${nextBatch} · ${safeSize} photos (${senderName} → ${receiverName})`;
+
+  return {
+    ...state,
+    training: {
+      ...prevTr,
+      queuedImages: nextQueued,
+      batchCount: nextBatch,
+      lastBatchLabel: label,
+      activeStatus: 'batch_delivered',
+    },
+    logs: appendLog(
+      state.logs,
+      `${senderName} → ${receiverName}: ${safeSize} photos ka batch (#${nextBatch}) deliver kiya (queue: ${nextQueued}).`,
+      now
+    ),
+  };
+}
+
+export function applyTrainingBatchProcess(
+  state: OfficeState,
+  trainerName: string,
+  batchSize: number = BATCH_SIZE,
+  now: Date = new Date()
+): OfficeState {
+  const prevTr = getTrainingStats(state);
+  const take = Math.min(Math.max(1, Math.floor(batchSize)), prevTr.queuedImages);
+  if (take <= 0) {
+    return state;
+  }
+  const csRunning =
+    state.gh.csState.toLowerCase() === 'available' ||
+    state.gh.csState.toLowerCase() === 'running';
+
+  return {
+    ...state,
+    training: {
+      ...prevTr,
+      queuedImages: prevTr.queuedImages - take,
+      trainedImages: prevTr.trainedImages + take,
+      activeStatus: csRunning ? 'training_running' : 'training_queued',
+    },
+    logs: appendLog(
+      state.logs,
+      csRunning
+        ? `${trainerName}: ${take} photos Cloud Codespace par training mein process hui (total: ${prevTr.trainedImages + take}).`
+        : `${trainerName}: ${take} photos batch queue pass (local prep: ${prevTr.trainedImages + take}; real GPU run pending).`,
+      now
+    ),
+  };
+}
+
+export function shouldTriggerWeeklyMeeting(state: OfficeState): boolean {
+  const tr = getTrainingStats(state);
+  return tr.dayOfWeek >= 7;
+}
+
+export function applyWeeklyMeetingComplete(
+  state: OfficeState,
+  now: Date = new Date()
+): OfficeState {
+  const prevTr = getTrainingStats(state);
+  const best = findBestAgent(state);
+  const nextAgents: Record<string, AgentState> = { ...state.agents };
+  for (const cfg of ALL_AGENTS) {
+    const cur = state.agents[cfg.name] ?? { coins: 50, mood: 80, energy: 85, done: 0 };
+    nextAgents[cfg.name] = {
+      ...cur,
+      mood: clamp(cur.mood + 8, 0, 100),
+      energy: clamp(cur.energy + 12, 0, 100),
+    };
+  }
+
+  return {
+    ...state,
+    agents: nextAgents,
+    training: {
+      ...prevTr,
+      weekNumber: prevTr.weekNumber + 1,
+      dayOfWeek: 1,
+      weeklyMeetingsDone: prevTr.weeklyMeetingsDone + 1,
+    },
+    logs: appendLog(
+      state.logs,
+      `Weekly Conference Meeting #${prevTr.weeklyMeetingsDone + 1} (Week ${prevTr.weekNumber}): ${prevTr.batchCount} batches, ${prevTr.trainedImages} processed, ${prevTr.queuedImages} queued, Star: ${best.name}. Week ${prevTr.weekNumber + 1} shuru!`,
       now
     ),
   };
@@ -467,6 +608,7 @@ export function serializeStateForRepo(state: OfficeState): string {
     tripPhotos: Array.isArray(state.tripPhotos) ? state.tripPhotos.slice(0, 6) : [],
     autoRun: Boolean(state.autoRun),
     cycleCount: typeof state.cycleCount === 'number' && state.cycleCount >= 0 ? state.cycleCount : 0,
+    training: getTrainingStats(state),
   };
 
   return JSON.stringify(payload, null, 2);
@@ -546,6 +688,37 @@ export function mergeRestoredState(raw: unknown, fallback: OfficeState): OfficeS
         }))
     : fallback.tripPhotos;
 
+  const rawTr = (obj.training && typeof obj.training === 'object' ? obj.training : {}) as Partial<TrainingStats>;
+  const trFallback = getTrainingStats(fallback);
+  const training: TrainingStats = {
+    queuedImages:
+      typeof rawTr.queuedImages === 'number' ? Math.max(0, Math.floor(rawTr.queuedImages)) : trFallback.queuedImages,
+    trainedImages:
+      typeof rawTr.trainedImages === 'number' ? Math.max(0, Math.floor(rawTr.trainedImages)) : trFallback.trainedImages,
+    batchCount:
+      typeof rawTr.batchCount === 'number' ? Math.max(0, Math.floor(rawTr.batchCount)) : trFallback.batchCount,
+    lastBatchLabel:
+      typeof rawTr.lastBatchLabel === 'string' ? sanitizeLogEntry(rawTr.lastBatchLabel) : trFallback.lastBatchLabel,
+    activeStatus:
+      rawTr.activeStatus === 'idle' ||
+      rawTr.activeStatus === 'collecting' ||
+      rawTr.activeStatus === 'batch_delivered' ||
+      rawTr.activeStatus === 'training_queued' ||
+      rawTr.activeStatus === 'training_running'
+        ? rawTr.activeStatus
+        : trFallback.activeStatus,
+    weekNumber:
+      typeof rawTr.weekNumber === 'number' && rawTr.weekNumber >= 1
+        ? Math.floor(rawTr.weekNumber)
+        : trFallback.weekNumber,
+    dayOfWeek:
+      typeof rawTr.dayOfWeek === 'number' ? clamp(Math.floor(rawTr.dayOfWeek), 1, 7) : trFallback.dayOfWeek,
+    weeklyMeetingsDone:
+      typeof rawTr.weeklyMeetingsDone === 'number'
+        ? Math.max(0, Math.floor(rawTr.weeklyMeetingsDone))
+        : trFallback.weeklyMeetingsDone,
+  };
+
   return {
     shift,
     sel,
@@ -556,5 +729,6 @@ export function mergeRestoredState(raw: unknown, fallback: OfficeState): OfficeS
     tripPhotos,
     autoRun: Boolean(obj.autoRun),
     cycleCount: typeof obj.cycleCount === 'number' && obj.cycleCount >= 0 ? obj.cycleCount : 0,
+    training,
   };
 }

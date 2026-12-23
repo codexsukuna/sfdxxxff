@@ -1,13 +1,20 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getShiftAgents, PIPELINE_SEAT_ORDER, VENDING_ITEMS } from '../office/agents';
 import { buildStaticSceneCanvas, drawDynamicFrame } from '../office/canvasRenderer';
+import { ConversationPair, getPipelineDialogue, getWeeklyMeetingRound, MeetingTurn } from '../office/dialogue';
+import { getAgentModelSummary } from '../office/models';
+import { BATCH_SIZE, getTrainingStats } from '../office/rules';
 import {
+  clampPan,
+  clampZoom,
   clientToWorld,
   DESKS,
   fitWorldTransform,
   HALLWAY,
   hitTestAgent,
+  MAX_ZOOM,
   MEETING_SPOTS,
+  MIN_ZOOM,
   OFFICE_DOOR,
   VENDING_MACHINE,
   WORLD_H,
@@ -18,7 +25,7 @@ import { AgentPose, OfficeState, Shift, VendingItemId } from '../types';
 
 export interface OfficeActionCommand {
   id: number;
-  type: 'pipeline' | 'shift' | 'vending';
+  type: 'pipeline' | 'shift' | 'vending' | 'meeting';
   agentName?: string;
   itemId?: VendingItemId;
 }
@@ -28,8 +35,11 @@ interface OfficeCanvasProps {
   command: OfficeActionCommand | null;
   onSelectAgent: (seatIndex: number) => void;
   onPipelineStepComplete: (agentName: string, line: string) => void;
+  onBatchDeliver: (senderName: string, receiverName: string) => void;
+  onTrainingProcess: (trainerName: string) => void;
   onPipelineCycleComplete: () => void;
   onShiftHandoverCommit: () => void;
+  onMeetingComplete: () => void;
   onVendingCommit: (agentName: string, itemId: VendingItemId) => boolean;
   onBusyChange: (busy: boolean) => void;
 }
@@ -40,19 +50,24 @@ interface Point {
 }
 
 interface ActiveAnim {
-  kind: 'pipeline' | 'shift' | 'vending';
+  kind: 'pipeline' | 'shift' | 'vending' | 'meeting';
   step: number;
-  phase: 'to_target' | 'hold' | 'to_home' | 'to_meeting' | 'handover' | 'exit' | 'enter';
+  phase: 'to_target' | 'hold' | 'to_home' | 'to_meeting' | 'handover' | 'exit' | 'enter' | 'discuss' | 'return';
   startedAt: number;
   duration: number;
   waypoints: Point[];
   activeAgent: string;
+  receiverName?: string;
   renderShift: Shift;
   outgoingNames: string[];
   incomingNames: string[];
   itemId?: VendingItemId;
   bubbleText?: string;
   bubbleSub?: string;
+  carryingBatch?: number;
+  dialogue?: ConversationPair;
+  meetingTurns?: MeetingTurn[];
+  meetingTurnIdx?: number;
   committedStep: boolean;
   trail: Point[];
   lastTrailAt: number;
@@ -65,6 +80,7 @@ const SHIFT_WALK_DURATION = 2400; // unhurried staggered walk to meeting table
 const SHIFT_HANDOVER_HOLD = 2500;
 const SHIFT_EXIT_DURATION = 2100;
 const SHIFT_ENTER_DURATION = 2400;
+const MEETING_TURN_HOLD = 2200; // readable conversational turn around conference table
 
 function easeInOutSine(t: number): number {
   return -(Math.cos(Math.PI * t) - 1) / 2;
@@ -180,8 +196,11 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   command,
   onSelectAgent,
   onPipelineStepComplete,
+  onBatchDeliver,
+  onTrainingProcess,
   onPipelineCycleComplete,
   onShiftHandoverCommit,
+  onMeetingComplete,
   onVendingCommit,
   onBusyChange,
 }) => {
@@ -190,6 +209,21 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const staticKeyRef = useRef<string>('');
   const transformRef = useRef<WorldTransform>(fitWorldTransform(1280, 720));
+  const [zoom, setZoom] = useState<number>(1);
+  const zoomRef = useRef<number>(1);
+  const panRef = useRef<{ panX: number; panY: number }>({ panX: 0, panY: 0 });
+  const dragRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origPanX: number;
+    origPanY: number;
+    moved: boolean;
+  }>({ active: false, pointerId: -1, startX: 0, startY: 0, origPanX: 0, origPanY: 0, moved: false });
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{ initialDist: number; initialZoom: number } | null>(null);
+  const lastTapRef = useRef<{ time: number; name: string }>({ time: 0, name: '' });
 
   const stateRef = useRef<OfficeState>(state);
   const posesRef = useRef<AgentPose[]>(makeHomePoses(state.shift));
@@ -205,16 +239,22 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   const callbacksRef = useRef({
     onSelectAgent,
     onPipelineStepComplete,
+    onBatchDeliver,
+    onTrainingProcess,
     onPipelineCycleComplete,
     onShiftHandoverCommit,
+    onMeetingComplete,
     onVendingCommit,
     onBusyChange,
   });
   callbacksRef.current = {
     onSelectAgent,
     onPipelineStepComplete,
+    onBatchDeliver,
+    onTrainingProcess,
     onPipelineCycleComplete,
     onShiftHandoverCommit,
+    onMeetingComplete,
     onVendingCommit,
     onBusyChange,
   };
@@ -223,10 +263,11 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
 
   const ensureStaticCache = (targetShift: Shift) => {
     const s = stateRef.current;
+    const tr = getTrainingStats(s);
     const totalCoins = Object.values(s.agents).reduce((sum, a) => sum + a.coins, 0);
     const doneTotal = Object.values(s.agents).reduce((sum, a) => sum + a.done, 0);
     const tripId = s.tripPhotos[0]?.id ?? '';
-    const key = `${targetShift}|${totalCoins}|${doneTotal}|${s.dataset.length}|${s.gh.csState}|${tripId}|${s.autoRun ? 1 : 0}|${s.cycleCount ?? 0}`;
+    const key = `${targetShift}|${totalCoins}|${doneTotal}|${s.dataset.length}|${s.gh.csState}|${tripId}|${s.autoRun ? 1 : 0}|${s.cycleCount ?? 0}|${tr.batchCount}|${tr.queuedImages}|${tr.trainedImages}|${tr.weekNumber}|${tr.dayOfWeek}`;
     if (staticCanvasRef.current && staticKeyRef.current === key) {
       return staticCanvasRef.current;
     }
@@ -251,7 +292,13 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
       canvas.height = targetH;
     }
 
-    const transform = fitWorldTransform(rect.width, rect.height);
+    const transform = fitWorldTransform(
+      rect.width,
+      rect.height,
+      zoomRef.current,
+      panRef.current.panX,
+      panRef.current.panY
+    );
     transformRef.current = transform;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -304,6 +351,8 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
           const curSeat = PIPELINE_SEAT_ORDER[anim.step];
           const curCfg = shiftAgents[curSeat];
           const isLast = anim.step === PIPELINE_SEAT_ORDER.length - 1;
+          const destSeat = anim.step === 0 ? 4 : PIPELINE_SEAT_ORDER[anim.step + 1];
+          const receiverCfg = isLast ? undefined : shiftAgents[destSeat];
           const base = makeHomePoses(anim.renderShift);
 
           if (anim.phase === 'to_target') {
@@ -321,18 +370,32 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
               target.facing = facingFromDelta(pos.dx, pos.dy);
               target.trail = anim.trail;
               target.highlightRing = true;
+              target.carryingBatch = anim.carryingBatch;
+              if (anim.carryingBatch && rawT > 0.2 && rawT < 0.92) {
+                target.bubble = `${anim.carryingBatch} photos leke aa rahi hoon`;
+              }
             }
             posesRef.current = base;
             if (rawT >= 1) {
+              const pair = getPipelineDialogue(curCfg, receiverCfg, stateRef.current, anim.step);
+              anim.dialogue = pair;
+              anim.receiverName = receiverCfg?.name;
               anim.phase = 'hold';
               anim.startedAt = nowMs;
-              anim.duration = 2000;
+              anim.duration = 2600;
               if (!anim.committedStep) {
                 anim.committedStep = true;
-                callbacksRef.current.onPipelineStepComplete(curCfg.name, curCfg.pipelineLine);
+                callbacksRef.current.onPipelineStepComplete(curCfg.name, pair.senderLine);
+                if (anim.step === 0 && receiverCfg) {
+                  callbacksRef.current.onBatchDeliver(curCfg.name, receiverCfg.name);
+                }
+                if (curCfg.seatIndex === 4) {
+                  callbacksRef.current.onTrainingProcess(curCfg.name);
+                }
               }
             }
           } else if (anim.phase === 'hold') {
+            const pair = anim.dialogue ?? getPipelineDialogue(curCfg, receiverCfg, stateRef.current, anim.step);
             const target = base.find((p) => p.name === curCfg.name);
             if (target) {
               const dest = anim.waypoints[anim.waypoints.length - 1];
@@ -340,10 +403,20 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
               target.y = dest.y;
               target.walking = false;
               target.facing = 'down';
-              target.bubble = curCfg.pipelineLine;
-              target.bubbleSub = '+10 coins · Energy -4%';
+              target.bubble = pair.senderLine;
+              target.bubbleSub = pair.senderSub ?? '+10 coins · Energy -4%';
               target.highlightRing = true;
               target.trail = anim.trail;
+              target.carryingBatch = anim.carryingBatch;
+            }
+            // Show authentic receiver reply slightly after sender arrives so it feels like a real conversation
+            if (receiverCfg && pair.receiverLine && rawT >= 0.34) {
+              const recPose = base.find((p) => p.name === receiverCfg.name);
+              if (recPose) {
+                recPose.bubble = pair.receiverLine;
+                recPose.bubbleSub = pair.receiverSub;
+                recPose.highlightRing = true;
+              }
             }
             posesRef.current = base;
             if (rawT >= 1) {
@@ -358,6 +431,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
                 anim.startedAt = nowMs;
                 anim.duration = calcWalkDuration(backPath, WALK_SPEED_PIPELINE);
                 anim.waypoints = backPath;
+                anim.carryingBatch = undefined; // handed over!
                 anim.trail = [];
                 anim.lastTrailAt = nowMs;
               }
@@ -383,24 +457,118 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
               const upcomingSeat = PIPELINE_SEAT_ORDER[nextStep];
               const upcomingCfg = shiftAgents[upcomingSeat];
               const nextIsLast = nextStep === PIPELINE_SEAT_ORDER.length - 1;
+              const nextTargetSeat = nextStep === 0 ? 4 : PIPELINE_SEAT_ORDER[nextStep + 1];
               const nextPath = nextIsLast
                 ? [{ x: DESKS[upcomingSeat].seatX, y: DESKS[upcomingSeat].seatY }]
-                : buildDeskToDeskPath(upcomingSeat, PIPELINE_SEAT_ORDER[nextStep + 1]);
+                : buildDeskToDeskPath(upcomingSeat, nextTargetSeat);
 
               anim.step = nextStep;
               anim.phase = nextIsLast ? 'hold' : 'to_target';
               anim.startedAt = nowMs;
-              anim.duration = nextIsLast ? 2200 : calcWalkDuration(nextPath, WALK_SPEED_PIPELINE);
+              anim.duration = nextIsLast ? 2400 : calcWalkDuration(nextPath, WALK_SPEED_PIPELINE);
               anim.committedStep = false;
               anim.activeAgent = upcomingCfg.name;
               anim.waypoints = nextPath;
+              anim.carryingBatch = upcomingSeat === 1 ? BATCH_SIZE : undefined;
+              anim.dialogue = nextIsLast
+                ? getPipelineDialogue(upcomingCfg, undefined, stateRef.current, nextStep)
+                : undefined;
               anim.trail = [];
               anim.lastTrailAt = nowMs;
 
               if (nextIsLast) {
                 anim.committedStep = true;
-                callbacksRef.current.onPipelineStepComplete(upcomingCfg.name, upcomingCfg.pipelineLine);
+                const line = anim.dialogue?.senderLine ?? upcomingCfg.pipelineLine;
+                callbacksRef.current.onPipelineStepComplete(upcomingCfg.name, line);
               }
+            }
+          }
+        } else if (anim.kind === 'meeting') {
+          const team = getShiftAgents(anim.renderShift);
+          const tableFacing = (idx: number): AgentPose['facing'] =>
+            idx < 3 ? 'down' : idx < 6 ? 'up' : 'right';
+
+          if (anim.phase === 'to_meeting') {
+            posesRef.current = team.map((cfg, idx) => {
+              const desk = DESKS[idx];
+              const spot = MEETING_SPOTS[idx];
+              const st = staggeredProgress(rawT, idx, 0.25);
+              const path = buildHallwayPath(desk.seatX, desk.seatY, spot.x, spot.y);
+              const pos = interpolatePath(path, st);
+              return {
+                name: cfg.name,
+                x: pos.x,
+                y: pos.y,
+                facing: st > 0.96 ? tableFacing(idx) : facingFromDelta(pos.dx, pos.dy),
+                walking: st > 0.01 && st < 0.98,
+                walkPhase: nowMs / 160 + idx * 0.7,
+                visible: true,
+              };
+            });
+            if (rawT >= 1) {
+              anim.phase = 'discuss';
+              anim.meetingTurns = getWeeklyMeetingRound(team, stateRef.current);
+              anim.meetingTurnIdx = 0;
+              anim.startedAt = nowMs;
+              anim.duration = MEETING_TURN_HOLD;
+            }
+          } else if (anim.phase === 'discuss') {
+            const turns = anim.meetingTurns ?? [];
+            const turnIdx = anim.meetingTurnIdx ?? 0;
+            const curTurn = turns[turnIdx];
+            posesRef.current = team.map((cfg, idx) => {
+              const spot = MEETING_SPOTS[idx];
+              const speaking = curTurn && curTurn.agentName === cfg.name;
+              return {
+                name: cfg.name,
+                x: spot.x,
+                y: spot.y,
+                facing: tableFacing(idx),
+                walking: false,
+                walkPhase: 0,
+                visible: true,
+                highlightRing: Boolean(speaking),
+                bubble: speaking ? curTurn.line : undefined,
+                bubbleSub: speaking ? curTurn.sub : undefined,
+                compactLabel: true,
+              };
+            });
+            if (rawT >= 1) {
+              if (turnIdx + 1 < turns.length) {
+                anim.meetingTurnIdx = turnIdx + 1;
+                anim.startedAt = nowMs;
+                anim.duration = MEETING_TURN_HOLD;
+              } else {
+                if (!anim.committedStep) {
+                  anim.committedStep = true;
+                  callbacksRef.current.onMeetingComplete();
+                }
+                anim.phase = 'return';
+                anim.startedAt = nowMs;
+                anim.duration = SHIFT_WALK_DURATION;
+              }
+            }
+          } else if (anim.phase === 'return') {
+            posesRef.current = team.map((cfg, idx) => {
+              const desk = DESKS[idx];
+              const spot = MEETING_SPOTS[idx];
+              const st = staggeredProgress(rawT, idx, 0.25);
+              const path = buildHallwayPath(spot.x, spot.y, desk.seatX, desk.seatY);
+              const pos = interpolatePath(path, st);
+              return {
+                name: cfg.name,
+                x: pos.x,
+                y: pos.y,
+                facing: st > 0.96 ? desk.facing : facingFromDelta(pos.dx, pos.dy),
+                walking: st > 0.01 && st < 0.98,
+                walkPhase: nowMs / 160 + idx * 0.7,
+                visible: true,
+              };
+            });
+            if (rawT >= 1) {
+              animRef.current = null;
+              posesRef.current = makeHomePoses(anim.renderShift);
+              callbacksRef.current.onBusyChange(false);
             }
           }
         } else if (anim.kind === 'vending') {
@@ -517,6 +685,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
                 highlightRing: idx === 0,
                 bubble: idx === 0 ? 'Bacha kaam log mein hai!' : undefined,
                 bubbleSub: idx === 0 ? 'Handover complete' : undefined,
+                compactLabel: true,
               };
             });
             if (rawT >= 1) {
@@ -638,10 +807,9 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
 
     if (command.type === 'pipeline') {
       const shiftAgents = getShiftAgents(stateRef.current.shift);
-      const firstSeat = PIPELINE_SEAT_ORDER[0];
-      const nextSeat = PIPELINE_SEAT_ORDER[1];
+      const firstSeat = PIPELINE_SEAT_ORDER[0]; // Data Hunter (seat 1)
       const firstCfg = shiftAgents[firstSeat];
-      const path = buildDeskToDeskPath(firstSeat, nextSeat);
+      const path = buildDeskToDeskPath(firstSeat, 4); // Walks straight to Trainer (seat 4) carrying 5-photo batch!
       renderShiftRef.current = stateRef.current.shift;
       callbacksRef.current.onBusyChange(true);
       animRef.current = {
@@ -652,6 +820,27 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
         duration: calcWalkDuration(path, WALK_SPEED_PIPELINE),
         waypoints: path,
         activeAgent: firstCfg.name,
+        carryingBatch: BATCH_SIZE,
+        renderShift: stateRef.current.shift,
+        outgoingNames: [],
+        incomingNames: [],
+        committedStep: false,
+        trail: [],
+        lastTrailAt: performance.now(),
+        nightTintAlpha: 0,
+      };
+      scheduleLoop();
+    } else if (command.type === 'meeting') {
+      renderShiftRef.current = stateRef.current.shift;
+      callbacksRef.current.onBusyChange(true);
+      animRef.current = {
+        kind: 'meeting',
+        step: 0,
+        phase: 'to_meeting',
+        startedAt: performance.now(),
+        duration: SHIFT_WALK_DURATION,
+        waypoints: [],
+        activeAgent: '',
         renderShift: stateRef.current.shift,
         outgoingNames: [],
         incomingNames: [],
@@ -743,7 +932,127 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const applyZoom = (nextZoom: number, nextPan?: { panX: number; panY: number }) => {
+    const canvas = canvasRef.current;
+    const rect = canvas?.getBoundingClientRect();
+    const clampedZ = clampZoom(nextZoom);
+    zoomRef.current = clampedZ;
+    if (rect) {
+      panRef.current =
+        clampedZ <= 1.001
+          ? { panX: 0, panY: 0 }
+          : clampPan(
+              nextPan ? nextPan.panX : panRef.current.panX,
+              nextPan ? nextPan.panY : panRef.current.panY,
+              rect.width,
+              rect.height,
+              clampedZ
+            );
+    } else if (clampedZ <= 1.001) {
+      panRef.current = { panX: 0, panY: 0 };
+    }
+    setZoom(clampedZ);
+    document.body.dataset.zoom = String(clampedZ);
+    renderFrameNow(performance.now());
+  };
+
+  useEffect(() => {
+    document.body.dataset.zoom = '1';
+  }, []);
+
+  const focusAgentAtZoom = (worldX: number, worldY: number, targetZoom: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const baseScale = Math.min(Math.max(1, rect.width) / WORLD_W, Math.max(1, rect.height) / WORLD_H);
+    const nextScale = baseScale * clampZoom(targetZoom);
+    const panX = (WORLD_W / 2 - worldX) * nextScale;
+    const panY = (WORLD_H / 2 - worldY) * nextScale;
+    applyZoom(targetZoom, { panX, panY });
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.25 : -0.25;
+    applyZoom(zoomRef.current + delta);
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    // Start two-finger pinch zoom if 2 pointers are down
+    if (pointersRef.current.size === 2) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      pinchRef.current = { initialDist: Math.max(1, dist), initialZoom: zoomRef.current };
+      dragRef.current.active = false;
+      return;
+    }
+
+    dragRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origPanX: panRef.current.panX,
+      origPanY: panRef.current.panY,
+      moved: false,
+    };
+    canvas.setPointerCapture?.(e.pointerId);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    // Two-finger pinch zoom
+    if (pointersRef.current.size === 2 && pinchRef.current) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const ratio = dist / pinchRef.current.initialDist;
+      applyZoom(pinchRef.current.initialZoom * ratio);
+      return;
+    }
+
+    // Drag pan when zoomed in
+    if (dragRef.current.active && dragRef.current.pointerId === e.pointerId) {
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      if (Math.hypot(dx, dy) > 6) {
+        dragRef.current.moved = true;
+      }
+      if (zoomRef.current > 1.01 && dragRef.current.moved) {
+        const rect = canvasRef.current?.getBoundingClientRect();
+        if (rect) {
+          panRef.current = clampPan(
+            dragRef.current.origPanX + dx,
+            dragRef.current.origPanY + dy,
+            rect.width,
+            rect.height,
+            zoomRef.current
+          );
+          renderFrameNow(performance.now());
+        }
+      }
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const wasMoved = dragRef.current.moved;
+    const wasSingleTap = pointersRef.current.size === 1 && !wasMoved;
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (dragRef.current.pointerId === e.pointerId) {
+      dragRef.current.active = false;
+      dragRef.current.moved = false;
+    }
+
+    if (!wasSingleTap) return;
+
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -757,16 +1066,37 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
     const cfg = shiftAgents.find((a) => a.name === hitName);
     if (!cfg) return;
 
+    // Double-tap on an agent zooms smoothly in/out to inspect them up close
+    const now = performance.now();
+    if (lastTapRef.current.name === cfg.name && now - lastTapRef.current.time < 340) {
+      lastTapRef.current = { time: 0, name: '' };
+      if (zoomRef.current > 1.3) {
+        applyZoom(MIN_ZOOM);
+      } else {
+        const pose = posesRef.current.find((p) => p.name === cfg.name);
+        focusAgentAtZoom(pose?.x ?? world.x, pose?.y ?? world.y, 2.1);
+      }
+      return;
+    }
+    lastTapRef.current = { time: now, name: cfg.name };
+
     callbacksRef.current.onSelectAgent(cfg.seatIndex);
     const st = stateRef.current.agents[cfg.name] ?? { coins: 50, mood: 80, energy: 85, done: 0 };
-    ambientThoughtAtRef.current = performance.now();
+    const mod = getAgentModelSummary(cfg);
+    ambientThoughtAtRef.current = now;
     tapBubbleRef.current = {
       agentName: cfg.name,
-      text: `${cfg.name} · ${cfg.role}`,
-      sub: `Energy ${st.energy}% · Mood ${st.mood}% · ${st.coins}c`,
-      expiresAt: performance.now() + 3400,
+      text: `${cfg.name} · ${cfg.role} (E:${st.energy}% · ${st.coins}c)`,
+      sub: `${mod.primary} · ${mod.location}`,
+      expiresAt: now + 3800,
     };
-    renderFrameNow(performance.now());
+    renderFrameNow(now);
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    pinchRef.current = null;
+    dragRef.current.active = false;
   };
 
   return (
@@ -778,9 +1108,47 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
         ref={canvasRef}
         data-testid="office-canvas"
         aria-label="Sukuna Software Company interactive office map"
+        onWheel={handleWheel}
         onPointerDown={handlePointerDown}
-        className="w-full h-full block touch-none cursor-pointer"
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        className={`w-full h-full block touch-none ${zoom > 1.01 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'}`}
       />
+
+      {/* Compact unobtrusive zoom controls in bottom-left margin */}
+      <div
+        className="absolute bottom-2.5 left-2.5 z-10 flex items-center gap-1 rounded-lg bg-[#141b26]/90 border border-slate-700/80 p-1 shadow-lg"
+        role="group"
+        aria-label="Zoom controls"
+      >
+        <button
+          type="button"
+          aria-label="Zoom out"
+          onClick={() => applyZoom(zoom - 0.35)}
+          disabled={zoom <= MIN_ZOOM}
+          className="h-7 w-7 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-100 text-sm font-bold leading-none flex items-center justify-center"
+        >
+          −
+        </button>
+        <button
+          type="button"
+          aria-label="Reset zoom"
+          onClick={() => applyZoom(MIN_ZOOM)}
+          className="h-7 px-2 rounded-md bg-slate-900/70 hover:bg-slate-800 text-slate-200 text-[11px] font-mono tabular-nums font-semibold whitespace-nowrap"
+        >
+          {zoom.toFixed(1)}×
+        </button>
+        <button
+          type="button"
+          aria-label="Zoom in"
+          onClick={() => applyZoom(zoom + 0.35)}
+          disabled={zoom >= MAX_ZOOM}
+          className="h-7 w-7 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-100 text-sm font-bold leading-none flex items-center justify-center"
+        >
+          +
+        </button>
+      </div>
     </div>
   );
 };

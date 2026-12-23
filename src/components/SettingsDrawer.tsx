@@ -15,12 +15,14 @@ import {
   Sun,
 } from 'lucide-react';
 import { getShiftAgents, VENDING_ITEMS } from '../office/agents';
+import { getAgentModelSummary, MODEL_LAYERS } from '../office/models';
 import {
   DEFAULT_REPO_NAME,
   estimateCodespaceUsage,
   getSelectedAgentName,
   parseGitHubRepoInput,
 } from '../office/rules';
+import { TelegramBotInfo } from '../services/telegram';
 import {
   DatasetDetail,
   LocalSecrets,
@@ -47,6 +49,12 @@ interface SettingsDrawerProps {
   onTeamTrip: () => void;
   onAddDatasetPhoto: (file: File, label: string, details: DatasetDetail[]) => { ok: boolean; reason?: string };
   onExportZip: () => Promise<void>;
+  tgBotInfo: TelegramBotInfo | null;
+  tgLastChatId: number | null;
+  tgLastEvent: string;
+  onConnectTelegram: (token: string) => Promise<string>;
+  onDisconnectTelegram: () => void;
+  onSendTelegramSummary: () => Promise<string>;
 }
 
 const DETAIL_OPTIONS: Array<{ id: DatasetDetail; label: string }> = [
@@ -75,8 +83,15 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onTeamTrip,
   onAddDatasetPhoto,
   onExportZip,
+  tgBotInfo,
+  tgLastChatId,
+  tgLastEvent,
+  onConnectTelegram,
+  onDisconnectTelegram,
+  onSendTelegramSummary,
 }) => {
   const [ghTokenDraft, setGhTokenDraft] = useState(secrets.ghToken);
+  const [tgTokenDraft, setTgTokenDraft] = useState(secrets.telegramToken);
   const [repoDraft, setRepoDraft] = useState(state.gh.repo || DEFAULT_REPO_NAME);
   const [publicDraft, setPublicDraft] = useState(Boolean(state.gh.isPublic));
   const [restoreInput, setRestoreInput] = useState('');
@@ -423,45 +438,156 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </div>
           </section>
 
-          {/* 5. Device-only Secret Tokens */}
+          {/* 5. Telegram Bot Direct Connect & Live Control */}
           <section className="space-y-2.5 pb-4 border-b border-slate-800">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold uppercase tracking-wide text-amber-400">
-                Bot & AI Keys
+                Telegram Bot Connect
               </h3>
-              <span className="flex items-center gap-1 text-[10.5px] text-slate-400">
-                <Lock className="w-3 h-3" /> Device only
+              <span
+                className={`text-[10.5px] font-mono ${
+                  tgBotInfo ? 'text-emerald-400' : 'text-slate-400'
+                }`}
+              >
+                {tgBotInfo ? `@${tgBotInfo.username}` : 'Not connected'}
               </span>
             </div>
 
             <div>
               <label htmlFor="s-tg-token" className="block text-[11px] text-slate-300 mb-1">
-                Telegram Bot Token
+                Telegram Bot Token (device only)
               </label>
               <input
                 id="s-tg-token"
                 type="password"
-                value={secrets.telegramToken}
-                onChange={(e) => onUpdateSecrets({ ...secrets, telegramToken: e.target.value })}
-                placeholder="Sirf is phone mein save hoga"
+                value={tgTokenDraft}
+                onChange={(e) => {
+                  setTgTokenDraft(e.target.value);
+                  onUpdateSecrets({ ...secrets, telegramToken: e.target.value });
+                }}
+                placeholder="123456789:AAH... (BotFather token)"
                 autoComplete="off"
                 className="w-full h-9 rounded-lg bg-[#0f1622] border border-slate-700 px-3 text-xs text-slate-100 font-mono"
               />
             </div>
 
-            <div>
-              <label htmlFor="s-ai-key" className="block text-[11px] text-slate-300 mb-1">
-                AI API Key (bade coding model ke liye)
-              </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => runAction(() => onConnectTelegram(tgTokenDraft))}
+                className="h-9 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 text-xs font-bold"
+              >
+                Bot Connect Karo
+              </button>
+              {tgBotInfo ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDisconnectTelegram();
+                    showStatus('Telegram bot disconnect hua.');
+                  }}
+                  className="h-9 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-red-300 text-xs font-semibold"
+                >
+                  Bot Roko
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!tgBotInfo || !tgLastChatId || actionBusy}
+                  onClick={() => runAction(onSendTelegramSummary)}
+                  className="h-9 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-100 text-xs font-semibold"
+                >
+                  Report Bhejo
+                </button>
+              )}
+            </div>
+
+            {tgBotInfo && (
+              <div className="rounded-lg bg-[#0f1622] border border-slate-800 px-3 py-2 text-[11px] space-y-1 text-slate-300">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Live Bot:</span>
+                  <span className="font-mono text-emerald-300">@{tgBotInfo.username}</span>
+                </div>
+                <div className="text-[10.5px] text-slate-400">
+                  Telegram par bhejo: <span className="font-mono text-slate-200">/status</span>,{' '}
+                  <span className="font-mono text-slate-200">/training</span>,{' '}
+                  <span className="font-mono text-slate-200">/agents</span>,{' '}
+                  <span className="font-mono text-slate-200">/models</span> ya koi photo.
+                </div>
+                {tgLastEvent && (
+                  <div className="text-[10.5px] font-mono text-sky-300 pt-0.5 truncate">
+                    Last: {tgLastEvent}
+                  </div>
+                )}
+                {tgLastChatId && (
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => runAction(onSendTelegramSummary)}
+                    className="mt-1 w-full h-8 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-[11px] font-semibold"
+                  >
+                    Live Status & Models Bhejo
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="pt-1">
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="s-ai-key" className="block text-[11px] text-slate-300">
+                  AI API Key (image scan & hard coding)
+                </label>
+                <span className="flex items-center gap-1 text-[10px] text-slate-400">
+                  <Lock className="w-3 h-3" /> Device only
+                </span>
+              </div>
               <input
                 id="s-ai-key"
                 type="password"
                 value={secrets.aiApiKey}
                 onChange={(e) => onUpdateSecrets({ ...secrets, aiApiKey: e.target.value })}
-                placeholder="Sirf is phone mein save hoga"
+                placeholder="Gemini API key (AIza...) — sirf phone mein rahegi"
                 autoComplete="off"
                 className="w-full h-9 rounded-lg bg-[#0f1622] border border-slate-700 px-3 text-xs text-slate-100 font-mono"
               />
+            </div>
+          </section>
+
+          {/* 5b. AI Models & Sharing Architecture */}
+          <section className="space-y-2 pb-4 border-b border-slate-800">
+            <h3 className="text-xs font-bold uppercase tracking-wide text-amber-400">
+              AI Models · Local & Shared
+            </h3>
+            <p className="text-[11px] text-slate-400 leading-snug">
+              Selected: <strong className="text-slate-200">{selectedCfg.name}</strong> →{' '}
+              <span className="font-mono text-sky-300">{getAgentModelSummary(selectedCfg).primary}</span>{' '}
+              ({getAgentModelSummary(selectedCfg).location})
+            </p>
+            <div className="space-y-1.5">
+              {MODEL_LAYERS.map((m) => (
+                <div
+                  key={m.id}
+                  className="rounded-lg bg-[#0f1622] border border-slate-800 px-2.5 py-2 text-[11px] space-y-0.5"
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                    <span className="font-bold text-slate-100 leading-snug">
+                      {m.name} <span className="font-mono font-normal text-slate-400">({m.sizeLabel})</span>
+                    </span>
+                    <span className="text-[10px] font-mono text-amber-300 shrink-0 whitespace-nowrap">
+                      {m.runtime}
+                    </span>
+                  </div>
+                  <div className="text-slate-400 leading-snug">
+                    {m.id === 'api'
+                      ? secrets.aiApiKey.trim()
+                        ? 'API Key configured'
+                        : 'API Key not set'
+                      : m.status}{' '}
+                    · {m.sharedAcross}
+                  </div>
+                </div>
+              ))}
             </div>
           </section>
 

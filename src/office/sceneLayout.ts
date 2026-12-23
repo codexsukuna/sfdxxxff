@@ -211,6 +211,9 @@ export const TRIP_FRAME = {
   h: 64,
 };
 
+export const MIN_ZOOM = 1;
+export const MAX_ZOOM = 3;
+
 export interface WorldTransform {
   scale: number;
   offsetX: number;
@@ -219,14 +222,50 @@ export interface WorldTransform {
   drawH: number;
 }
 
-export function fitWorldTransform(viewW: number, viewH: number): WorldTransform {
+export function clampZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return MIN_ZOOM;
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(zoom.toFixed(2))));
+}
+
+export function clampPan(
+  panX: number,
+  panY: number,
+  viewW: number,
+  viewH: number,
+  zoom: number
+): { panX: number; panY: number } {
+  const safeZoom = clampZoom(zoom);
+  if (safeZoom <= 1.001) {
+    return { panX: 0, panY: 0 };
+  }
+  const baseScale = Math.min(Math.max(1, viewW) / WORLD_W, Math.max(1, viewH) / WORLD_H);
+  const drawW = WORLD_W * baseScale * safeZoom;
+  const drawH = WORLD_H * baseScale * safeZoom;
+  const maxOffsetX = Math.max(0, (drawW - viewW) / 2 + 40);
+  const maxOffsetY = Math.max(0, (drawH - viewH) / 2 + 40);
+  return {
+    panX: Math.max(-maxOffsetX, Math.min(maxOffsetX, panX)),
+    panY: Math.max(-maxOffsetY, Math.min(maxOffsetY, panY)),
+  };
+}
+
+export function fitWorldTransform(
+  viewW: number,
+  viewH: number,
+  zoom: number = 1,
+  panX: number = 0,
+  panY: number = 0
+): WorldTransform {
   const safeW = Math.max(1, viewW);
   const safeH = Math.max(1, viewH);
-  const scale = Math.min(safeW / WORLD_W, safeH / WORLD_H);
+  const safeZoom = clampZoom(zoom);
+  const baseScale = Math.min(safeW / WORLD_W, safeH / WORLD_H);
+  const scale = baseScale * safeZoom;
   const drawW = WORLD_W * scale;
   const drawH = WORLD_H * scale;
-  const offsetX = (safeW - drawW) / 2;
-  const offsetY = (safeH - drawH) / 2;
+  const clamped = clampPan(panX, panY, safeW, safeH, safeZoom);
+  const offsetX = (safeW - drawW) / 2 + clamped.panX;
+  const offsetY = (safeH - drawH) / 2 + clamped.panY;
   return { scale, offsetX, offsetY, drawW, drawH };
 }
 

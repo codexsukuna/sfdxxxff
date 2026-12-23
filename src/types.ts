@@ -71,6 +71,17 @@ export interface GitHubMeta {
   monthlyLimit?: number;
 }
 
+export interface TrainingStats {
+  queuedImages: number;
+  trainedImages: number;
+  batchCount: number;
+  lastBatchLabel: string;
+  activeStatus: 'idle' | 'collecting' | 'batch_delivered' | 'training_queued' | 'training_running';
+  weekNumber: number;
+  dayOfWeek: number; // 1..7 (Day 7 triggers Weekly Conference Meeting)
+  weeklyMeetingsDone: number;
+}
+
 export interface OfficeState {
   shift: Shift;
   sel: number; // 0..6 selected seat index within current shift
@@ -81,6 +92,7 @@ export interface OfficeState {
   tripPhotos: TeamTripPhoto[];
   autoRun?: boolean;
   cycleCount?: number;
+  training?: TrainingStats;
 }
 
 export interface LocalSecrets {
@@ -108,4 +120,6 @@ export interface AgentPose {
   bubbleSub?: string;
   trail?: Array<{ x: number; y: number }>;
   highlightRing?: boolean;
+  carryingBatch?: number;
+  compactLabel?: boolean;
 }

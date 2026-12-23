@@ -1,5 +1,5 @@
 import { getAgentConfigByName, getShiftAgents, VENDING_ITEMS } from './agents';
-import { computeTotalCoins, findBestAgent, getSelectedAgentName } from './rules';
+import { BATCH_SIZE, computeTotalCoins, findBestAgent, getSelectedAgentName, getTrainingStats } from './rules';
 import {
   CEO_CABIN,
   DESKS,
@@ -513,8 +513,9 @@ function drawWallBoards(ctx: CanvasRenderingContext2D, state: OfficeState, t: Th
   ctx.textAlign = 'left';
   ctx.fillText('Internal points only · real money nahi', r.x + 14, r.y + 56);
 
-  // Training Board (honest status — NO fake accuracy!)
+  // Training Board (honest live batch & week status — NO fake accuracy!)
   const tr = TRAINING_BOARD;
+  const trStats = getTrainingStats(state);
   ctx.fillStyle = t.boardBorder;
   roundRect(ctx, tr.x - 2, tr.y - 2, tr.w + 4, tr.h + 4, 10);
   ctx.fill();
@@ -527,22 +528,26 @@ function drawWallBoards(ctx: CanvasRenderingContext2D, state: OfficeState, t: Th
   ctx.textAlign = 'left';
   ctx.fillText('TRAINING BOARD', tr.x + 14, tr.y + 19);
 
+  ctx.fillStyle = '#A5B4FC';
+  ctx.font = '600 10px "JetBrains Mono", monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText(`Week ${trStats.weekNumber} · Day ${trStats.dayOfWeek}/7`, tr.x + tr.w - 14, tr.y + 19);
+
   ctx.fillStyle = t.boardText;
-  ctx.font = '700 14px "JetBrains Mono", monospace';
-  ctx.fillText(`${state.dataset.length} photos`, tr.x + 14, tr.y + 42);
+  ctx.font = '700 13px "JetBrains Mono", monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(`${trStats.trainedImages} done · ${trStats.queuedImages} queued`, tr.x + 14, tr.y + 41);
 
   ctx.fillStyle = '#CBD5E1';
-  ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.font = '600 10.5px "Plus Jakarta Sans", system-ui, sans-serif';
   ctx.textAlign = 'right';
-  ctx.fillText(`Codespace: ${csStateText}`, tr.x + tr.w - 14, tr.y + 41);
+  ctx.fillText(`${trStats.batchCount}×${BATCH_SIZE} batch`, tr.x + tr.w - 14, tr.y + 41);
 
   ctx.fillStyle = state.autoRun ? '#4ADE80' : '#94A3B8';
   ctx.font = '400 9px "Plus Jakarta Sans", system-ui, sans-serif';
   ctx.textAlign = 'left';
   ctx.fillText(
-    state.autoRun
-      ? `Auto Loop ON · Cycle #${state.cycleCount ?? 0} · Cloud train pending`
-      : 'Training abhi VPS/Codespace par nahi chali',
+    `Codespace: ${csStateText} · Real photos: ${state.dataset.length}`,
     tr.x + 14,
     tr.y + 56
   );
@@ -829,14 +834,44 @@ function drawAgentSprite(
     ctx.fill();
   }
 
+  // If agent is carrying a batch of photos (e.g. 5 images from Data Hunter -> Trainer), draw stacked photo cards!
+  if (pose.carryingBatch && pose.carryingBatch > 0) {
+    const bx = pose.facing === 'left' ? -28 : 16;
+    const by = 0;
+    // Back photo cards
+    ctx.fillStyle = '#CBD5E1';
+    roundRect(ctx, bx + 4, by - 4, 15, 13, 2);
+    ctx.fill();
+    ctx.fillStyle = '#E2E8F0';
+    roundRect(ctx, bx + 2, by - 2, 15, 13, 2);
+    ctx.fill();
+    // Front photo card
+    ctx.fillStyle = '#FFFFFF';
+    roundRect(ctx, bx, by, 15, 13, 2);
+    ctx.fill();
+    ctx.fillStyle = '#0D9488';
+    ctx.fillRect(bx + 2, by + 2, 11, 7);
+    ctx.fillStyle = '#38BDF8';
+    ctx.fillRect(bx + 2, by + 2, 11, 3.5);
+    // Tiny count badge
+    ctx.fillStyle = '#0F172A';
+    ctx.beginPath();
+    ctx.arc(bx + 15, by + 1, 7.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2DD4BF';
+    ctx.font = '700 8.5px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(String(pose.carryingBatch), bx + 15, by + 4);
+  }
+
   ctx.restore();
 
   // Name Plate: `Naam · Role` + colored dot + thin energy bar directly beneath
   // For seated top-row agents, place cleanly BELOW the desk so monitors stay 100% unobstructed!
-  const label = `${cfg.name} · ${cfg.role}`;
+  const label = pose.compactLabel ? cfg.name : `${cfg.name} · ${cfg.role}`;
   ctx.font = '700 10.5px "Plus Jakarta Sans", system-ui, sans-serif';
   const textW = ctx.measureText(label).width;
-  const plateW = Math.max(84, textW + 24);
+  const plateW = pose.compactLabel ? Math.max(56, textW + 20) : Math.max(84, textW + 24);
   const plateH = 20;
   const desk = DESKS[cfg.seatIndex];
   const isSeatedTopRow =
@@ -891,15 +926,15 @@ function drawSpeechBubble(
   ctx.save();
   ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
   const w1 = ctx.measureText(text).width;
-  ctx.font = '400 10px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.font = '400 10px "JetBrains Mono", monospace';
   const w2 = subtext ? ctx.measureText(subtext).width : 0;
 
-  const bw = Math.min(250, Math.max(108, Math.max(w1, w2) + 24));
-  const bh = subtext ? 40 : 26;
+  const bw = Math.min(370, Math.max(120, Math.max(w1, w2) + 36));
+  const bh = subtext ? 42 : 28;
 
   // Clamp bubble inside world box so it never clips!
-  const bx = Math.max(24, Math.min(WORLD_W - bw - 24, x - bw / 2));
-  const by = Math.max(20, y - bh - 34);
+  const bx = Math.max(20, Math.min(WORLD_W - bw - 20, x - bw / 2));
+  const by = Math.max(18, y - bh - 34);
 
   ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
   roundRect(ctx, bx, by, bw, bh, 8);
@@ -917,12 +952,12 @@ function drawSpeechBubble(
   ctx.fillStyle = '#F8FAFC';
   ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(text, bx + bw / 2, by + (subtext ? 16 : 17), bw - 14);
+  ctx.fillText(text, bx + bw / 2, by + (subtext ? 16 : 18), bw - 20);
 
   if (subtext) {
     ctx.fillStyle = '#FBBF24';
     ctx.font = '400 10px "JetBrains Mono", monospace';
-    ctx.fillText(subtext, bx + bw / 2, by + 31, bw - 14);
+    ctx.fillText(subtext, bx + bw / 2, by + 32, bw - 20);
   }
   ctx.restore();
 }

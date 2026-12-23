@@ -5,16 +5,22 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import { TopBar } from './components/TopBar';
 import {
   addDatasetItem,
+  applyBatchDelivery,
   applyPipelineStep,
   applyRestDay,
   applyShiftSwitch,
   applyTeamTrip,
+  applyTrainingBatchProcess,
   applyVendingPurchase,
+  applyWeeklyMeetingComplete,
+  BATCH_SIZE,
   computeTotalCoins,
   estimateCodespaceUsage,
   formatClockTime,
+  getTrainingStats,
   parseGitHubRepoInput,
   shouldAutoSwitchShift,
+  shouldTriggerWeeklyMeeting,
 } from './office/rules';
 import {
   connectAndEnsureRepo,
@@ -26,6 +32,19 @@ import {
   startCodespace,
   stopCodespace,
 } from './services/github';
+import {
+  formatTelegramAgentsReport,
+  formatTelegramModelsReport,
+  formatTelegramStatusReport,
+  formatTelegramTrainingReport,
+} from './office/models';
+import {
+  analyzeTelegramPhotoWithApi,
+  fetchTelegramUpdates,
+  sendTelegramMessage,
+  TelegramBotInfo,
+  verifyTelegramBot,
+} from './services/telegram';
 import {
   isPreviouslyConnected,
   loadLocalSecrets,
@@ -52,6 +71,11 @@ export default function App() {
   const [isBusyAnim, setIsBusyAnim] = useState(false);
   const [clockText, setClockText] = useState(() => formatClockTime());
   const [command, setCommand] = useState<OfficeActionCommand | null>(null);
+  const [tgBotInfo, setTgBotInfo] = useState<TelegramBotInfo | null>(null);
+  const [tgLastChatId, setTgLastChatId] = useState<number | null>(null);
+  const [tgLastEvent, setTgLastEvent] = useState<string>('');
+  const tgOffsetRef = useRef<number>(0);
+  const tgPollingBusyRef = useRef<boolean>(false);
   const cmdSeqRef = useRef(1);
   const officeStateRef = useRef(officeState);
   const secretsRef = useRef(secrets);
@@ -131,6 +155,72 @@ export default function App() {
     }, 60 * 1000);
     return () => window.clearInterval(id);
   }, [enteredOffice, secrets.ghToken, officeState.gh.owner]);
+
+  // Telegram Bot live polling when connected (every 3.5s)
+  useEffect(() => {
+    if (!tgBotInfo || !secrets.telegramToken.trim()) return;
+    const poll = async () => {
+      if (tgPollingBusyRef.current) return;
+      tgPollingBusyRef.current = true;
+      try {
+        const token = secretsRef.current.telegramToken.trim();
+        if (!token) return;
+        const updates = await fetchTelegramUpdates(token, tgOffsetRef.current);
+        for (const u of updates) {
+          tgOffsetRef.current = Math.max(tgOffsetRef.current, u.update_id + 1);
+          const msg = u.message;
+          if (!msg?.chat?.id) continue;
+          const chatId = msg.chat.id;
+          setTgLastChatId(chatId);
+
+          if (msg.photo && msg.photo.length > 0) {
+            const bestPhoto = msg.photo[msg.photo.length - 1];
+            setTgLastEvent('Photo aayi — scan ho rahi hai...');
+            const reply = await analyzeTelegramPhotoWithApi(
+              token,
+              bestPhoto.file_id,
+              msg.caption || '',
+              secretsRef.current.aiApiKey
+            );
+            await sendTelegramMessage(token, chatId, reply);
+            setTgLastEvent('Photo reply bhej diya.');
+            continue;
+          }
+
+          const cmd = (msg.text || '').trim().toLowerCase().split(' ')[0];
+          const curState = officeStateRef.current;
+          if (cmd === '/agents') {
+            await sendTelegramMessage(token, chatId, formatTelegramAgentsReport(curState));
+            setTgLastEvent('/agents bhej diya');
+          } else if (cmd === '/training' || cmd === '/batch') {
+            await sendTelegramMessage(token, chatId, formatTelegramTrainingReport(curState));
+            setTgLastEvent('/training bhej diya');
+          } else if (cmd === '/models') {
+            await sendTelegramMessage(
+              token,
+              chatId,
+              formatTelegramModelsReport(Boolean(secretsRef.current.aiApiKey.trim()))
+            );
+            setTgLastEvent('/models bhej diya');
+          } else if (cmd === '/status' || cmd === '/start' || cmd === '/help') {
+            await sendTelegramMessage(token, chatId, formatTelegramStatusReport(curState));
+            setTgLastEvent(`${cmd} bhej diya`);
+          } else if (msg.text) {
+            await sendTelegramMessage(token, chatId, formatTelegramStatusReport(curState));
+            setTgLastEvent(`Message mila: ${msg.text.slice(0, 24)}`);
+          }
+        }
+      } catch {
+        // Ignore transient network errors quietly
+      } finally {
+        tgPollingBusyRef.current = false;
+      }
+    };
+    const id = window.setInterval(() => {
+      void poll();
+    }, 3500);
+    return () => window.clearInterval(id);
+  }, [tgBotInfo, secrets.telegramToken]);
 
   // Expose lightweight testable DOM attributes
   const totalCoins = computeTotalCoins(officeState);
@@ -376,6 +466,14 @@ export default function App() {
     setOfficeState((prev) => applyPipelineStep(prev, agentName, line));
   }, []);
 
+  const handleBatchDeliver = useCallback((senderName: string, receiverName: string) => {
+    setOfficeState((prev) => applyBatchDelivery(prev, senderName, receiverName, BATCH_SIZE));
+  }, []);
+
+  const handleTrainingProcess = useCallback((trainerName: string) => {
+    setOfficeState((prev) => applyTrainingBatchProcess(prev, trainerName, BATCH_SIZE));
+  }, []);
+
   const handlePipelineCycleComplete = useCallback(() => {
     let shouldSwitch = false;
     setOfficeState((prev) => {
@@ -411,8 +509,37 @@ export default function App() {
   }, []);
 
   const handleShiftHandoverCommit = useCallback(() => {
-    setOfficeState((prev) => applyShiftSwitch(prev));
-  }, []);
+    let triggerMeeting = false;
+    setOfficeState((prev) => {
+      const next = applyShiftSwitch(prev);
+      triggerMeeting = Boolean(next.autoRun) && shouldTriggerWeeklyMeeting(next);
+      return next;
+    });
+    if (triggerMeeting) {
+      window.setTimeout(() => {
+        if (officeStateRef.current.autoRun) {
+          triggerCommand('meeting', undefined, true);
+        }
+      }, 3600);
+    }
+  }, [triggerCommand]);
+
+  const handleMeetingComplete = useCallback(() => {
+    let nextSnapshot: OfficeState | null = null;
+    setOfficeState((prev) => {
+      const updated = applyWeeklyMeetingComplete(prev);
+      nextSnapshot = updated;
+      return updated;
+    });
+    const token = secretsRef.current.telegramToken.trim();
+    if (token && tgLastChatId && nextSnapshot) {
+      void sendTelegramMessage(
+        token,
+        tgLastChatId,
+        `Weekly Conference Meeting complete!\n\n${formatTelegramTrainingReport(nextSnapshot)}`
+      ).catch(() => {});
+    }
+  }, [tgLastChatId]);
 
   const handleVendingCommit = useCallback((agentName: string, itemId: VendingItemId): boolean => {
     let ok = false;
@@ -452,6 +579,44 @@ export default function App() {
     []
   );
 
+  const handleConnectTelegram = useCallback(async (token: string): Promise<string> => {
+    const clean = token.trim();
+    const info = await verifyTelegramBot(clean);
+    setSecrets((prev) => ({ ...prev, telegramToken: clean }));
+    setTgBotInfo(info);
+    setTgLastEvent('Connected · waiting for command');
+    setOfficeState((prev) => ({
+      ...prev,
+      logs: [
+        `${formatClockTime()} — Telegram bot connected: @${info.username}.`,
+        ...prev.logs,
+      ].slice(0, 80),
+    }));
+    return `Telegram bot connected: @${info.username}`;
+  }, []);
+
+  const handleDisconnectTelegram = useCallback(() => {
+    setTgBotInfo(null);
+    setTgLastEvent('');
+    setOfficeState((prev) => ({
+      ...prev,
+      logs: [`${formatClockTime()} — Telegram bot disconnect hua.`, ...prev.logs].slice(0, 80),
+    }));
+  }, []);
+
+  const handleSendTelegramSummary = useCallback(async (): Promise<string> => {
+    const token = secretsRef.current.telegramToken.trim();
+    if (!token || !tgBotInfo || !tgLastChatId) {
+      throw new Error('Pehle bot ko Telegram par ek message (/start) bhejo.');
+    }
+    const text =
+      `${formatTelegramStatusReport(officeStateRef.current)}\n\n` +
+      formatTelegramModelsReport(Boolean(secretsRef.current.aiApiKey.trim()));
+    await sendTelegramMessage(token, tgLastChatId, text);
+    setTgLastEvent('Status & Models bhej diya');
+    return 'Telegram par live status aur models bhej diye.';
+  }, [tgBotInfo, tgLastChatId]);
+
   if (!enteredOffice) {
     return (
       <ConnectScreen
@@ -464,6 +629,8 @@ export default function App() {
     );
   }
 
+  const trStats = getTrainingStats(officeState);
+
   return (
     <div className="h-screen w-screen bg-[#11161d] flex flex-col overflow-hidden">
       <TopBar
@@ -471,7 +638,10 @@ export default function App() {
         clockText={clockText}
         isBusy={isBusyAnim}
         autoRun={Boolean(officeState.autoRun)}
+        weekNumber={trStats.weekNumber}
+        dayOfWeek={trStats.dayOfWeek}
         onToggleAutoRun={handleToggleAutoRun}
+        onStartMeeting={() => triggerCommand('meeting')}
         onSwitchShift={() => triggerCommand('shift')}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -481,8 +651,11 @@ export default function App() {
         command={command}
         onSelectAgent={handleSelectAgent}
         onPipelineStepComplete={handlePipelineStepComplete}
+        onBatchDeliver={handleBatchDeliver}
+        onTrainingProcess={handleTrainingProcess}
         onPipelineCycleComplete={handlePipelineCycleComplete}
         onShiftHandoverCommit={handleShiftHandoverCommit}
+        onMeetingComplete={handleMeetingComplete}
         onVendingCommit={handleVendingCommit}
         onBusyChange={setIsBusyAnim}
       />
@@ -506,6 +679,12 @@ export default function App() {
         onTeamTrip={handleTeamTrip}
         onAddDatasetPhoto={handleAddDatasetPhoto}
         onExportZip={() => exportOfficeZip(officeStateRef.current)}
+        tgBotInfo={tgBotInfo}
+        tgLastChatId={tgLastChatId}
+        tgLastEvent={tgLastEvent}
+        onConnectTelegram={handleConnectTelegram}
+        onDisconnectTelegram={handleDisconnectTelegram}
+        onSendTelegramSummary={handleSendTelegramSummary}
       />
     </div>
   );
